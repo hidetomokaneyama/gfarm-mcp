@@ -7,6 +7,7 @@ import re
 import selectors
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -34,6 +35,8 @@ class Policy:
     log_prefixes: tuple[str, ...] = ("logs",)
     log_extensions: tuple[str, ...] = (".log", ".txt")
     max_log_bytes: int = 1024 * 1024
+    # Gfarm's default minimum_free_disk_space; gfmd does not schedule writes below it.
+    min_free_bytes: int = 512 * 1024 * 1024
 
     @classmethod
     def from_env(cls) -> "Policy":
@@ -67,6 +70,7 @@ class Policy:
             max_timeout_seconds=int(os.environ.get("HPCI_MCP_TIMEOUT_SECONDS", "30")),
             log_prefixes=prefixes,
             max_log_bytes=int(os.environ.get("HPCI_MCP_MAX_LOG_BYTES", str(1024 * 1024))),
+            min_free_bytes=int(os.environ.get("HPCI_MCP_MIN_FREE_BYTES", str(512 * 1024 * 1024))),
         )
 
 
@@ -98,6 +102,153 @@ def redact_text(value: str) -> str:
     return value
 
 
+# gfmdhost -l: "%c %-6s %-5s %c %-12s %s %d" (state, role, replication, kind, cluster, host, port)
+_GFMD_STATES = {
+    "+": "ok", "|": "behind", "-": "inactive", "x": "out_of_sync",
+    "e": "seqnum_error", "?": "unknown", "u": "unsupported",
+}
+_GFMD_KINDS = {"m": "default_master", "c": "master_candidate", "s": "slave_only"}
+# gfhost -l: load average, authentication letter, architecture, CPUs, host, port, flags[(addr)]
+_LOAD_NUMERIC = re.compile(r"^\d+\.\d\d/\d+\.\d\d/\d+\.\d\d$")
+_LOAD_REFUSED = "-.--/-.--/-.--"   # the machine answered but gfsd refused the connection
+_LOAD_DOWN = "x.xx/x.xx/x.xx"      # no answer
+# "x": the load query (UDP) answered but the authenticated gfsd connection (TCP, TLS, ...) failed.
+_CONNECTION_FAILED, _NOT_TRIED = "x", "-"
+GFARM_HOST_FLAG_READONLY = 0x1
+_GFDF_NUMBER = re.compile(r"^-?\d+$")
+_PROBLEM_HOST_LIMIT = 32
+
+
+def parse_gfmdhost(text: str) -> list[dict[str, Any]]:
+    rows = []
+    for line in text.splitlines():
+        fields = line.split()
+        if (len(fields) != 7 or fields[0] not in _GFMD_STATES or fields[1] not in ("master", "slave")
+                or not fields[6].isdigit()):
+            continue
+        rows.append({
+            "state": _GFMD_STATES[fields[0]], "state_symbol": fields[0], "role": fields[1],
+            "replication": None if fields[2] == "-" else fields[2],
+            "kind": _GFMD_KINDS.get(fields[3], fields[3]), "cluster": fields[4],
+            "host": fields[5], "port": int(fields[6]),
+        })
+    return rows
+
+
+def parse_gfdf(text: str) -> tuple[list[dict[str, Any]], dict[str, int] | None]:
+    """Per-file-server rows and the total row of plain gfdf output (1 KiB blocks)."""
+    hosts: list[dict[str, Any]] = []
+    total = None
+    after_separator = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and set(stripped) == {"-"}:
+            after_separator = True
+            continue
+        fields = stripped.split()
+        if len(fields) < 4 or not all(_GFDF_NUMBER.match(value) for value in fields[:3]):
+            continue
+        row = {"blocks_kib": int(fields[0]), "used_kib": int(fields[1]), "avail_kib": int(fields[2])}
+        if after_separator:
+            total = row
+        elif len(fields) == 5:
+            hosts.append({**row, "host": fields[4]})
+    return hosts, total
+
+
+def parse_gfhost_long(text: str) -> list[dict[str, Any]]:
+    """gfhost -l rows; interface addresses are dropped."""
+    rows = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 7:
+            continue
+        load, auth = fields[0], fields[1]
+        flags = re.match(r"(\d+)", fields[6])
+        if (not (_LOAD_NUMERIC.match(load) or load in (_LOAD_REFUSED, _LOAD_DOWN))
+                or flags is None or not fields[5].isdigit()):
+            continue
+        if _LOAD_NUMERIC.match(load):
+            state = "connection_failed" if auth in (_CONNECTION_FAILED, _NOT_TRIED) else "up"
+        elif load == _LOAD_REFUSED:
+            state = "gfsd_refused"
+        else:
+            state = "unreachable"
+        rows.append({
+            "host": fields[4], "state": state, "accessible": state == "up",
+            "read_only": bool(int(flags.group(1)) & GFARM_HOST_FLAG_READONLY),
+            "architecture": fields[2], "port": int(fields[5]),
+            "load_1_5_15": load if state == "up" else None,
+        })
+    return rows
+
+
+def parse_gfhost_errors(text: str) -> dict[str, str]:
+    """gfhost -v diagnostics, "host: Gfarm error string", as host -> reason."""
+    reasons = {}
+    for line in text.splitlines():
+        match = re.match(r"^(\S+): (.{1,200})$", line.strip())
+        if match:
+            reasons[match.group(1)] = redact_text(match.group(2))
+    return reasons
+
+
+def evaluate_health(gfmdhost: tuple[str, str | None], gfdf: tuple[str, str | None],
+                    gfhost: tuple[str, str | None], min_free_bytes: int,
+                    gfhost_stderr: str = "") -> dict[str, Any]:
+    """Each command is (stdout, error or None). Returns the three checks and the verdict."""
+    servers = parse_gfmdhost(gfmdhost[0]) if gfmdhost[1] is None else []
+    masters = [row for row in servers if row["role"] == "master"]
+    metadata = {
+        "ok": any(row["state"] == "ok" for row in masters),
+        "master": masters[0]["host"] if masters else None,
+        "servers": servers[:16],
+        "not_ok_count": sum(1 for row in servers if row["state"] != "ok"),
+        "error": gfmdhost[1],
+    }
+    file_rows = parse_gfhost_long(gfhost[0])
+    states: dict[str, int] = {}
+    for row in file_rows:
+        states[row["state"]] = states.get(row["state"], 0) + 1
+    accessible = [row for row in file_rows if row["accessible"]]
+    reasons = parse_gfhost_errors(gfhost_stderr)
+    problems = [{"host": row["host"], "state": row["state"], "reason": reasons.get(row["host"])}
+                for row in file_rows if not row["accessible"]]
+    file_servers = {
+        "ok": bool(accessible),
+        "registered_count": len(file_rows), "accessible_count": len(accessible),
+        "read_only_count": sum(1 for row in file_rows if row["read_only"]),
+        "state_counts": states,
+        "not_accessible": problems[:_PROBLEM_HOST_LIMIT],
+        "not_accessible_truncated": len(problems) > _PROBLEM_HOST_LIMIT,
+        "error": gfhost[1] if not file_rows else None,
+    }
+    df_hosts, total = parse_gfdf(gfdf[0]) if gfdf[1] is None else ([], None)
+    by_host = {row["host"]: row for row in file_rows}
+    writable = []
+    for row in df_hosts:
+        state = by_host.get(row["host"])
+        usable = state is None or (state["accessible"] and not state["read_only"])
+        if usable and row["avail_kib"] * 1024 > min_free_bytes:
+            writable.append(row)
+    capacity = {
+        "ok": bool(writable),
+        "min_free_bytes": min_free_bytes,
+        "writable_file_server_count": len(writable),
+        "writable_avail_bytes": sum(row["avail_kib"] for row in writable) * 1024,
+        "largest_writable_avail_bytes": max((row["avail_kib"] for row in writable), default=0) * 1024,
+        "total_bytes": total["blocks_kib"] * 1024 if total else None,
+        "total_used_bytes": total["used_kib"] * 1024 if total else None,
+        "total_avail_bytes": total["avail_kib"] * 1024 if total else None,
+        "file_server_state_known": bool(file_rows),
+        "error": gfdf[1],
+    }
+    failed = [name for name, check in (("metadata", metadata), ("capacity", capacity),
+                                       ("file_servers", file_servers)) if not check["ok"]]
+    return {"ok": not failed, "failed_checks": failed, "metadata": metadata,
+            "capacity": capacity, "file_servers": file_servers}
+
+
 def _parse_mtime(month: str, day: str, when: str) -> str | None:
     now = datetime.now(timezone.utc)
     try:
@@ -126,6 +277,7 @@ class GfarmOps:
         "gfdf",
         "gfexport",
         "gfwhoami",
+        "gfmdhost",
     }
 
     def __init__(self, policy: Policy):
@@ -159,6 +311,7 @@ class GfarmOps:
         timeout: int | None = None,
         max_bytes: int | None = None,
         allow_truncate: bool = False,
+        check: bool = True,
     ) -> CommandResult:
         argv = self._command(name, args)
         timeout = min(timeout or self.policy.max_timeout_seconds, self.policy.max_timeout_seconds)
@@ -215,7 +368,7 @@ class GfarmOps:
             returncode=returncode,
             truncated=truncated,
         )
-        if result.returncode != 0 and not (allow_truncate and result.truncated):
+        if check and result.returncode != 0 and not (allow_truncate and result.truncated):
             detail = redact_text(result.stderr.strip())[:2000]
             raise CommandError(f"{name} failed ({result.returncode}): {detail}")
         return result
@@ -355,6 +508,8 @@ class GfarmOps:
             "max_scan_entries": self.policy.max_scan_entries,
             "max_output_bytes": self.policy.max_output_bytes,
             "grep_log_prefixes": list(self.policy.log_prefixes),
+            "health_tools": ["gfarm_health", "gfarm_whoami"],
+            "health_min_free_bytes": self.policy.min_free_bytes,
         }
 
     def inventory_page(
@@ -556,6 +711,63 @@ class GfarmOps:
             return {"hosts": rows[:16], "host_count": len(rows), "truncated": len(rows) > 16}
 
         return self._audit("gfhost_health", {"root_id": root_id}, call)
+
+    def _path_args(self, root_id: str | None) -> list[str]:
+        if root_id is None:
+            return []
+        uri, _ = self._resolve(root_id, "")
+        return ["-P", uri]
+
+    def _gfarm_user(self, path_args: list[str]) -> str:
+        name = self._run("gfwhoami", path_args, max_bytes=4096).stdout.strip()
+        if not re.fullmatch(r"\S{1,256}", name):
+            raise CommandError("unexpected gfwhoami output")
+        return name
+
+    def gfarm_whoami(self, root_id: str | None = None) -> dict[str, Any]:
+        def call() -> dict[str, Any]:
+            return {"gfarm_user": self._gfarm_user(self._path_args(root_id)), "root_id": root_id,
+                    "source": "gfwhoami"}
+
+        return self._audit("gfarm_whoami", {"root_id": root_id}, call)
+
+    def gfarm_health(self, root_id: str | None = None, min_free_bytes: int | None = None) -> dict[str, Any]:
+        def call() -> dict[str, Any]:
+            threshold = self.policy.min_free_bytes if min_free_bytes is None else min_free_bytes
+            if type(threshold) is not int or threshold < 0:
+                raise PolicyError("min_free_bytes must be a non-negative integer")
+            path_args = self._path_args(root_id)
+            started = time.monotonic()
+
+            def attempt(name: str, args: list[str], check: bool = True) -> tuple[str, str | None, str]:
+                try:
+                    result = self._run(name, args, max_bytes=256 * 1024, check=check)
+                except (CommandError, OSError) as exc:
+                    return "", redact_text(str(exc))[:300], ""
+                return result.stdout, None, result.stderr
+
+            def who() -> tuple[str | None, str | None]:
+                try:
+                    return self._gfarm_user(path_args), None
+                except (CommandError, OSError) as exc:
+                    return None, redact_text(str(exc))[:300]
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                user = pool.submit(who)
+                gfmdhost = pool.submit(attempt, "gfmdhost", ["-l", *path_args])
+                gfdf = pool.submit(attempt, "gfdf", path_args)
+                # gfhost may exit non-zero when some file servers fail; the rows still count.
+                gfhost = pool.submit(attempt, "gfhost", ["-lvu", *path_args], False)
+                hosts = gfhost.result()
+                result = evaluate_health(gfmdhost.result()[:2], gfdf.result()[:2], hosts[:2], threshold,
+                                         gfhost_stderr=hosts[2])
+                gfarm_user, user_error = user.result()
+            return {**result, "gfarm_user": gfarm_user, "gfarm_user_error": user_error,
+                    "root_id": root_id, "commands": ["gfwhoami", "gfmdhost -l", "gfdf", "gfhost -lvu"],
+                    "checked_at": datetime.now(timezone.utc).isoformat(),
+                    "duration_ms": round((time.monotonic() - started) * 1000, 2)}
+
+        return self._audit("gfarm_health", {"root_id": root_id, "min_free_bytes": min_free_bytes}, call)
 
     def checksum_verify(
         self, root_id: str, relative_path: str, expected_checksum: str

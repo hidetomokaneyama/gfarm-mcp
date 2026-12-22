@@ -156,8 +156,8 @@ class SourceTests(unittest.TestCase):
                         os.environ, {'HPCI_MCP_ROOTS_JSON': '{"example_root":"gfarm:///example-data"}'}):
             spec.loader.exec_module(module)
         self.assertTrue({'policy_info', 'inventory_page', 'find_xml_passports',
-            'get_object_binding', 'get_xml_passport'}.issubset(registered))
-        self.assertEqual(len(registered), 15)
+            'get_object_binding', 'get_xml_passport', 'gfarm_health', 'gfarm_whoami'}.issubset(registered))
+        self.assertEqual(len(registered), 17)
 
 
 if __name__ == '__main__':

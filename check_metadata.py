@@ -24,7 +24,7 @@ if __name__ == "__main__":
     socket.socket.connect_ex = reject
     socket.socket.sendto = reject
     suite = unittest.defaultTestLoader.discover(str(root / "tests"))
-    if suite.countTestCases() != 10:
-        raise SystemExit("Expected eight source-reader and two search tests")
+    if suite.countTestCases() != 17:
+        raise SystemExit("Expected eight source-reader, two search and seven health tests")
     outcome = unittest.TextTestRunner().run(suite)
     raise SystemExit(0 if outcome.wasSuccessful() else 1)
