@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -18,7 +19,14 @@ MAX_FILES = 100
 MAX_FILE_BYTES = 256 * 1024**2
 MAX_TOTAL_BYTES = 1024**3
 MAX_PARALLELISM = 8
-TRANSFER_SECONDS = 300
+TRANSFER_SECONDS = 300            # minimum per-file stream budget
+MIN_TRANSFER_RATE = 256 * 1024    # bytes/s assumed when the budget is sized from the file
+MAX_TRANSFER_SECONDS = 3600
+STALL_SECONDS = 120               # body bytes must keep arriving at least this often
+STREAM_CHUNK = 1024 * 1024
+DEFAULT_ATTEMPTS = 3
+MAX_ATTEMPTS = 5
+RETRY_DELAYS = (5, 20, 60, 120)   # seconds before attempts 2, 3, 4 and 5
 METADATA_SECONDS = 30
 JSON_LIMIT = 512 * 1024
 DIAGNOSTIC_LIMIT = 64 * 1024
@@ -60,6 +68,19 @@ def validate_request(uris, parallelism=4, expected_sha256=None):
     if any(not isinstance(v, str) or not SHA.fullmatch(v) for v in expected.values()):
         raise ValueError('expected SHA must be lowercase SHA-256')
     return dict(expected)
+
+
+def transfer_seconds(size):
+    """Per-file stream budget: at least TRANSFER_SECONDS, longer for large files, capped."""
+    if type(size) is not int or size < 0:
+        raise ValueError('size must be a non-negative integer')
+    return min(MAX_TRANSFER_SECONDS, max(TRANSFER_SECONDS, math.ceil(size / MIN_TRANSFER_RATE)))
+
+
+def validate_attempts(value):
+    if type(value) is not int or not 1 <= value <= MAX_ATTEMPTS:
+        raise ValueError('max_attempts must be 1..5')
+    return value
 
 
 def local_name(index, uri):
@@ -130,12 +151,53 @@ def write_json_at(fd, name, value):
         os.fsync(out.fileno())
 
 
+def private_file(info, size=None):
+    """A regular, single-link file owned by us and closed to group and others."""
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077
+            and info.st_nlink == 1 and (size is None or info.st_size == size))
+
+
+def read_json_at(fd, name, limit=JSON_LIMIT):
+    """Read a receipt this service wrote earlier; refuse links and foreign or open files."""
+    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    with os.fdopen(handle, 'rb') as inp:
+        info = os.fstat(inp.fileno())
+        if not private_file(info) or info.st_size > limit:
+            raise ValueError('unsafe or oversized receipt')
+        raw = inp.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('unsafe or oversized receipt')
+    return json.loads(raw)
+
+
+def copy_verified_at(src_fd, name, dst_fd, size, sha):
+    """Copy an earlier verified download into a new batch directory; never overwrite."""
+    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=src_fd)
+    with os.fdopen(handle, 'rb') as inp:
+        if not private_file(os.fstat(inp.fileno()), size):
+            raise ValueError('unsafe or wrong-size earlier download')
+        digest = hashlib.sha256()
+        total = 0
+        out_handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                             dir_fd=dst_fd)
+        with os.fdopen(out_handle, 'wb') as out:
+            while chunk := inp.read(STREAM_CHUNK):
+                out.write(chunk)
+                digest.update(chunk)
+                total += len(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+    if total != size or digest.hexdigest() != sha:
+        os.unlink(name, dir_fd=dst_fd)
+        raise ValueError('earlier download changed; not reused')
+    verify_file_at(dst_fd, name, size, sha)
+
+
 def verify_file_at(fd, name, size, sha):
     handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
     with os.fdopen(handle, 'rb') as inp:
         before = os.fstat(inp.fileno())
-        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid()
-                or before.st_mode & 0o077 or before.st_nlink != 1 or before.st_size != size):
+        if not private_file(before, size):
             raise ValueError('unsafe or wrong-size downloaded file')
         digest = hashlib.file_digest(inp, 'sha256').hexdigest()
         after = os.fstat(inp.fileno())

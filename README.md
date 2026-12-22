@@ -19,7 +19,7 @@ python3.11 -I -S -B check_metadata.py
 python3.11 -I -S -B uri_download/run_tests.py
 ```
 
-Expect 10 metadata and search checks and 45 transfer tests. These use the standard library, stub MCP registration, and use local synthetic streams instead of Gfarm or SSH. No network access, credentials or model downloads are needed. They do not exercise live transport or measure performance.
+Expect 10 metadata and search checks and 65 transfer tests. These use the standard library, stub MCP registration, and use local synthetic streams instead of Gfarm or SSH. No network access, credentials or model downloads are needed. They do not exercise live transport or measure performance.
 
 ## Using the servers
 
@@ -50,8 +50,37 @@ This is the URI-based implementation, not the older fixed-list service. It needs
 1. Call `policy_info` on the download server to inspect limits. It does not contact the remote host.
 2. Call `preflight_downloads` with a list of canonical Gfarm URIs, a new directory under an allowed parent, and optional parallelism. A preflight reads metadata only.
 3. For an explicitly requested transfer, use `download_files` with the same arguments. Provide `expected_sha256` as a URI-to-digest map from a trusted storage record to compare received bytes against that record. Without that map a transfer check alone cannot identify the originally stored file.
+4. If a batch fails and the user asks to retry, call `retry_failed_downloads` with the failed directory as `previous_destination_dir` and a new `destination_dir`. See below.
 
-Parallelism is per request, default 4 and range 1–8. The destination must not exist; its parent must already exist. Inspect failures before retrying and never reuse a failed destination. Files are saved on the receiving host, not returned as payloads to the MCP client. Pre/post observations do not make retrieval atomic.
+Parallelism is per request, default 4 and range 1–8. Larger files start first, which shortens a batch whose sizes differ; results and receipts keep the request order. The destination must not exist; its parent must already exist. Files are saved on the receiving host, not returned as payloads to the MCP client. Pre/post observations do not make retrieval atomic.
+
+#### Time limits
+
+Each file has a stream budget of at least 300 seconds, extended for large files at an assumed minimum rate of 256 KiB/s and capped at one hour (256 MiB gets 1,024 seconds). A stream that delivers no bytes for 120 seconds is abandoned as stalled instead of waiting for the whole budget. The remote helper applies the same size-based budget to `gfexport`, so deploy the updated `remote.py` and `common.py` together. The framing is unchanged, so an older helper still works with this server but keeps its fixed 300-second limit.
+
+#### Retries inside a batch
+
+`download_files` retries each file up to `max_attempts` times (1–5, default 3; 1 turns retries off), waiting 5, 20, 60 and 120 seconds before attempts 2 to 5. Only failures that a later attempt may get past are retried:
+
+| Retried | Not retried |
+| --- | --- |
+| ssh connection failure (ssh exit status 255) | Received bytes differ from `expected_sha256` |
+| Stalled stream or exceeded time budget | Source metadata or ACL changed since the preflight |
+| Remote helper `TimeoutError`, `RuntimeError` (for example an unavailable file server) or connection errors | Remote `ValueError` (not a regular file, size mismatch) |
+| Footer digest differs from the bytes received | Local errors such as a full disk or an existing file |
+
+The preflight retries only ssh connection failures and remote time-outs, because a preflight `RuntimeError` usually means a missing file or denied access. Before each new attempt, the failed attempt's `.partial` file is removed from the new batch directory. Every receipt records `attempts` and the type of each failed attempt. Only fixed reasons and exception type names are kept, never remote or ssh messages. By default the first final failure stops new transfers. Set `continue_on_failure` to transfer the remaining files anyway, then retry only the failures.
+
+#### Retrying a failed batch
+
+A failed or interrupted destination is never written to again. `retry_failed_downloads` reads its `_request.json` and per-file receipts, and builds a new directory with the same local names:
+
+- Files that passed earlier are checked again against their receipts (size and SHA-256) and copied locally instead of downloaded again.
+- All other files, including any whose earlier copy has changed, are preflighted and downloaded again, with the same `expected_sha256` map.
+- It also works when the earlier run left neither `_result.json` nor `_interrupted.json` (for example after a crash). The new `_request.json` records `retry_of` and the earlier batch's state.
+- If nothing is left to retry, it returns `NOTHING_TO_RETRY` and creates no directory.
+
+The earlier directory can be deleted once the new one is complete.
 
 ## License
 
