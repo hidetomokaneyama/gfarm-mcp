@@ -43,6 +43,7 @@ class NoServer:
 for name in ['mcp', 'mcp.server', 'mcp.server.fastmcp']:
     sys.modules[name] = types.ModuleType(name)
 sys.modules['mcp.server.fastmcp'].FastMCP = NoServer
+sys.modules['mcp.server.fastmcp'].Context = type('Context', (), {})
 import test_download
 suite = unittest.defaultTestLoader.loadTestsFromModule(test_download)
 result = unittest.TextTestRunner(verbosity=1).run(suite)

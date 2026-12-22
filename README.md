@@ -19,7 +19,7 @@ python3.11 -I -S -B check_metadata.py
 python3.11 -I -S -B uri_download/run_tests.py
 ```
 
-Expect 10 metadata and search checks and 65 transfer tests. These use the standard library, stub MCP registration, and use local synthetic streams instead of Gfarm or SSH. No network access, credentials or model downloads are needed. They do not exercise live transport or measure performance.
+Expect 10 metadata and search checks and 69 transfer tests. These use the standard library, stub MCP registration, and use local synthetic streams instead of Gfarm or SSH. No network access, credentials or model downloads are needed. They do not exercise live transport or measure performance.
 
 ## Using the servers
 
@@ -51,6 +51,9 @@ This is the URI-based implementation, not the older fixed-list service. It needs
 2. Call `preflight_downloads` with a list of canonical Gfarm URIs, a new directory under an allowed parent, and optional parallelism. A preflight reads metadata only.
 3. For an explicitly requested transfer, use `download_files` with the same arguments. Provide `expected_sha256` as a URI-to-digest map from a trusted storage record to compare received bytes against that record. Without that map a transfer check alone cannot identify the originally stored file.
 4. If a batch fails and the user asks to retry, call `retry_failed_downloads` with the failed directory as `previous_destination_dir` and a new `destination_dir`. See below.
+5. Call `download_status` with a batch directory to see each file's state and whether a retry is needed. It reads only local receipts; with `verify` it also re-checks passed files.
+
+Tools carry MCP annotations: `policy_info` and `download_status` are local and read-only, `preflight_downloads` is read-only but contacts the remote host, and the two transfer tools create a new local directory without overwriting anything or writing to Gfarm. When the client sends a progress token, the transfer tools report bytes received through MCP progress notifications about every 2 seconds. A client that has gone away never fails a transfer.
 
 Parallelism is per request, default 4 and range 1–8. Larger files start first, which shortens a batch whose sizes differ; results and receipts keep the request order. The destination must not exist; its parent must already exist. Files are saved on the receiving host, not returned as payloads to the MCP client. Pre/post observations do not make retrieval atomic.
 

@@ -533,6 +533,48 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.inspector.await_count, 2)
         self.assertEqual(self.sleeps, [5])
 
+    async def test_progress_notifications_reach_total(self):
+        reports = []
+
+        class Ctx:
+            async def report_progress(self, progress, total, message):
+                reports.append((progress, total, message))
+
+        self.service.progress_seconds = .005
+        uris = [URI + str(i) for i in range(6)]
+        result = await self.service.download_files(uris, self.destination, 2, ctx=Ctx())
+        self.assertEqual(result['status'], 'PASS')
+        values = [r[0] for r in reports]
+        self.assertEqual(values, sorted(set(values)))
+        self.assertEqual(reports[-1][:2], (len(uris) * len(DATA), len(uris) * len(DATA)))
+        self.assertGreater(len(reports), 1)
+
+    async def test_progress_failure_never_fails_transfer(self):
+        class Broken:
+            async def report_progress(self, *args):
+                raise ConnectionResetError('client went away')
+
+        self.service.progress_seconds = .005
+        result = await self.service.download_files([URI + '0', URI + '1'], self.destination, ctx=Broken())
+        self.assertEqual(result['status'], 'PASS')
+
+    async def test_download_status_reads_without_network(self):
+        uris = [URI + str(i) for i in range(3)]
+        await self.failed_first_batch(uris, 1)
+        (Path(self.destination) / c.local_name(2, uris[2])).write_bytes(b'Y' * len(DATA))
+        status = await self.service.download_status(self.destination)
+        self.assertEqual(status['state_counts'], {'passed': 2, 'failed': 1})
+        self.assertTrue(status['retry_needed'])
+        self.assertFalse(status['running_in_this_session'])
+        checked = await self.service.download_status(self.destination, verify=True)
+        self.assertEqual([f.get('verified') for f in checked['files']], [True, None, False])
+        self.inspector.assert_not_called()
+        self.streamer.assert_not_called()
+        with self.assertRaises(ValueError):
+            await self.service.download_status('/tmp/elsewhere')
+        with self.assertRaises(ValueError):
+            await self.service.download_status(self.destination, verify='yes')
+
     async def failed_first_batch(self, uris, bad_index, expected=None):
         async def stream(obj, fd, name, expected_sha):
             if obj['uri'] == uris[bad_index]:
@@ -728,6 +770,15 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FileExistsError):
             await self.run_stream()
         self.assertEqual((self.root / 'target').read_bytes(), b'keep')
+
+    async def test_byte_counter_sees_every_chunk(self):
+        received = []
+        token = server.BYTES_RECEIVED.set(received.append)
+        try:
+            await self.run_stream()
+        finally:
+            server.BYTES_RECEIVED.reset(token)
+        self.assertEqual(sum(received), len(DATA))
 
     async def test_bounded_diagnostics(self):
         stream = asyncio.StreamReader()

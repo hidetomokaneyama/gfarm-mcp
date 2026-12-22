@@ -8,6 +8,7 @@ is retried into a new directory with retry_failed_downloads.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -17,7 +18,7 @@ import re
 import signal
 import time
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 import common as c
 
 REMOTE = '/home/example-user/gfarm-download-helper'
@@ -47,6 +48,9 @@ INSPECT_RETRYABLE = frozenset({'TimeoutError', 'TimeoutExpired', 'ConnectionErro
                                'ConnectionResetError', 'BrokenPipeError', 'KeyboardInterrupt'})
 SETTLE_SECONDS = 5
 METADATA_MARGIN_SECONDS = 180
+PROGRESS_SECONDS = 2
+# Per-worker byte counter for progress notifications; streams call it per chunk.
+BYTES_RECEIVED = contextvars.ContextVar('bytes_received', default=None)
 
 
 class TransferError(Exception):
@@ -185,6 +189,7 @@ async def stream_one(obj, dir_fd, filename, expected_sha=None):
         if (header.get('protocol') != c.PROTOCOL or header.get('uri') != obj['uri']
                 or header.get('before') != obj or type(header.get('pid')) is not int):
             raise TransferError('unexpected stream header', False)
+        counter = BYTES_RECEIVED.get()
         timing['body_started'] = time.monotonic()
         digest = hashlib.sha256()
         handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -202,6 +207,8 @@ async def stream_one(obj, dir_fd, filename, expected_sha=None):
                 out.write(raw)
                 digest.update(raw)
                 remaining -= len(raw)
+                if counter is not None:
+                    counter(len(raw))
             out.flush()
             os.fsync(out.fileno())
         timing['body_ended'] = time.monotonic()
@@ -262,10 +269,12 @@ async def stream_one(obj, dir_fd, filename, expected_sha=None):
 
 class DownloadService:
     def __init__(self, inspector=inspect_remote, streamer=stream_one, roots=c.ALLOWED_MAC_ROOTS,
-                 retry_delays=c.RETRY_DELAYS, sleep=asyncio.sleep):
+                 retry_delays=c.RETRY_DELAYS, sleep=asyncio.sleep, progress_seconds=PROGRESS_SECONDS):
         self.inspector, self.streamer, self.roots = inspector, streamer, roots
         self.retry_delays, self.sleep = tuple(retry_delays), sleep
+        self.progress_seconds = progress_seconds
         self.lock = asyncio.Lock()
+        self.current_destination = None
 
     def delay(self, failed_attempt):
         return self.retry_delays[min(failed_attempt, len(self.retry_delays)) - 1]
@@ -282,6 +291,7 @@ class DownloadService:
                 'parallelism_default': 4, 'parallelism_max': c.MAX_PARALLELISM,
                 'parallelism_scope': 'per request; no cluster-global concurrency guarantee',
                 'scheduling': 'largest file first; results keep request order',
+                'progress_notifications': 'bytes received, when the client sends a progress token',
                 'per_file_stream_timeout_seconds': c.TRANSFER_SECONDS,
                 'per_file_stream_timeout_rule': {
                     'minimum_seconds': c.TRANSFER_SECONDS, 'maximum_seconds': c.MAX_TRANSFER_SECONDS,
@@ -345,7 +355,8 @@ class DownloadService:
                              parallelism: int = 4,
                              expected_sha256: dict[str, str] | None = None,
                              max_attempts: int = c.DEFAULT_ATTEMPTS,
-                             continue_on_failure: bool = False) -> dict:
+                             continue_on_failure: bool = False,
+                             ctx: Context | None = None) -> dict:
         """Download requested URIs in parallel to a NEW Mac directory; no approval ID/JSON.
 
         Call only when the user requests download. Preserve the returned URI list.
@@ -365,11 +376,12 @@ class DownloadService:
             return await self._run_batch(
                 uris, destination_dir, parallelism, expected_sha256 or {}, max_attempts,
                 continue_on_failure, dict(enumerate(checked['objects'])), began,
-                checked['elapsed_seconds'], {'preflight': checked})
+                checked['elapsed_seconds'], {'preflight': checked}, report=progress_reporter(ctx))
 
     async def retry_failed_downloads(self, previous_destination_dir: str, destination_dir: str,
                                      parallelism: int = 4, max_attempts: int = c.DEFAULT_ATTEMPTS,
-                                     continue_on_failure: bool = False) -> dict:
+                                     continue_on_failure: bool = False,
+                                     ctx: Context | None = None) -> dict:
         """Re-transfer, into a NEW directory, the files of an earlier batch that did not pass.
 
         Call only when the user asks to retry. Files that passed earlier are re-verified
@@ -419,9 +431,72 @@ class DownloadService:
                     dict(zip(pending, checked['objects'])), began, time.monotonic() - started,
                     {'retry_of': previous_destination_dir, 'previous_batch_state': state,
                      'retried_uris': pending_uris, 'preflight': checked},
-                    reused=reused, previous_fd=previous_fd, previous_dir=previous_destination_dir)
+                    reused=reused, previous_fd=previous_fd, previous_dir=previous_destination_dir,
+                    report=progress_reporter(ctx))
             finally:
                 os.close(previous_fd)
+
+    async def download_status(self, destination_dir: str, verify: bool = False) -> dict:
+        """Read-only summary of a batch directory; no network and no Gfarm access.
+
+        Shows per-file state (passed, failed, partial, not started or running), whether a
+        retry is needed, and with verify=true re-checks passed files against their receipts.
+        """
+        if type(verify) is not bool:
+            raise ValueError('verify must be a boolean')
+        return await asyncio.to_thread(self._status, destination_dir, verify)
+
+    def _status(self, destination_dir, verify):
+        path = c.destination_parts(destination_dir, self.roots)
+        fd = c.open_directory(path)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError('not a private batch directory')
+            request = c.read_json_at(fd, '_request.json')
+            if not isinstance(request, dict):
+                raise ValueError('batch request is unreadable')
+            uris = request.get('uris')
+            expected = c.validate_request(uris, 1, request.get('expected_sha256') or None)
+            files, counts = [], {}
+            for index, uri in enumerate(uris):
+                name = c.local_name(index, uri)
+                entry = {'uri': uri, 'filename': name}
+                try:
+                    receipt = c.read_json_at(fd, f'{index + 1:04d}.receipt.json')
+                except FileNotFoundError:
+                    receipt = None
+                except (OSError, ValueError):
+                    receipt = False
+                if receipt is None:
+                    try:
+                        os.stat(name + '.partial', dir_fd=fd, follow_symlinks=False)
+                        entry['state'] = 'partial'
+                    except FileNotFoundError:
+                        entry['state'] = 'not_started_or_running'
+                elif receipt is False or not isinstance(receipt, dict):
+                    entry['state'] = 'receipt_unreadable'
+                elif receipt.get('status') == 'PASS':
+                    entry.update(state='passed', size_bytes=receipt.get('size_bytes'),
+                                 attempts=receipt.get('attempts'))
+                    if verify:
+                        entry['verified'] = self._reusable(fd, index, uri, expected.get(uri)) is not None
+                else:
+                    entry.update(state='failed', reason=receipt.get('reason'),
+                                 retryable=receipt.get('retryable'), attempts=receipt.get('attempts'))
+                counts[entry['state']] = counts.get(entry['state'], 0) + 1
+                files.append(entry)
+            running = self.lock.locked() and self.current_destination == destination_dir
+            not_passed = len(uris) - counts.get('passed', 0)
+            if verify:
+                not_passed += sum(1 for f in files if f.get('verified') is False)
+            return {'destination_dir': destination_dir, 'batch_state': self._batch_state(fd),
+                    'running_in_this_session': running, 'requested_count': len(uris),
+                    'state_counts': counts, 'retry_of': request.get('retry_of'),
+                    'retry_needed': not running and not_passed > 0,
+                    'verified': verify, 'files': files}
+        finally:
+            os.close(fd)
 
     @staticmethod
     def _batch_state(fd):
@@ -456,7 +531,7 @@ class DownloadService:
 
     async def _run_batch(self, uris, destination_dir, parallelism, expected, max_attempts,
                          continue_on_failure, objects, began, preflight_seconds, request_extra,
-                         reused=None, previous_fd=None, previous_dir=None):
+                         reused=None, previous_fd=None, previous_dir=None, report=None):
         """Create the new directory, copy reused files, then stream objects (index -> preflight)."""
         reused = reused or {}
         transfer_bytes = sum(o['binding']['size_bytes'] for o in objects.values())
@@ -475,15 +550,36 @@ class DownloadService:
         cursor = running = maximum = 0
         stop = False
         tasks = []
+        total_bytes = transfer_bytes + reused_bytes
+        progress = {'done': 0, 'inflight': {}, 'reported': -1}
 
         def record(index, result):
             results[index] = result
             c.write_json_at(dir_fd, f'{index + 1:04d}.receipt.json', result)
 
+        def progress_value():
+            return min(total_bytes, progress['done'] + sum(progress['inflight'].values()))
+
+        async def send_progress(final=False):
+            value = total_bytes if final else progress_value()
+            if report is not None and value > progress['reported']:
+                progress['reported'] = value
+                passed = sum(1 for r in results if r and r['status'] == 'PASS')
+                failed = sum(1 for r in results if r and r['status'] != 'PASS')
+                await report(value, total_bytes, f'{passed}/{len(uris)} files done, {failed} failed')
+
+        async def ticker():
+            while True:
+                await asyncio.sleep(self.progress_seconds)
+                await send_progress()
+
         async def transfer(index):
             obj = objects[index]
             name = c.local_name(index, obj['uri'])
             errors = []
+
+            def count(n):
+                progress['inflight'][index] = progress['inflight'].get(index, 0) + n
 
             def failure(attempt):
                 return {'status': 'FAIL', 'uri': obj['uri'], 'filename': name, **errors[-1],
@@ -500,6 +596,7 @@ class DownloadService:
                         os.unlink(name + '.partial', dir_fd=dir_fd)
                     except FileNotFoundError:
                         pass
+                token = BYTES_RECEIVED.set(count)
                 try:
                     result = await self.streamer(obj, dir_fd, name, expected.get(obj['uri']))
                     if result.get('status') != 'PASS' or result.get('uri') != obj['uri']:
@@ -511,6 +608,10 @@ class DownloadService:
                     if errors[-1]['retryable'] and attempt < max_attempts and not stop:
                         continue
                     return failure(attempt)
+                finally:
+                    BYTES_RECEIVED.reset(token)
+                    progress['inflight'].pop(index, None)
+                progress['done'] += obj['binding']['size_bytes']
                 result.update(local_path=str(destination / name), attempts=attempt, attempt_errors=errors)
                 return result
 
@@ -529,6 +630,8 @@ class DownloadService:
                     stop = True
                 record(index, result)
 
+        progress_task = None
+        self.current_destination = destination_dir
         try:
             c.write_json_at(dir_fd, '_request.json', {
                 'uris': uris, 'destination_dir': destination_dir, 'parallelism': parallelism,
@@ -545,11 +648,18 @@ class DownloadService:
                     result = {'status': 'FAIL', 'uri': uris[index], 'filename': name, **failure_info(error),
                               'reason': 'earlier download could not be reused', 'attempts': 0}
                     stop = stop or not continue_on_failure
+                else:
+                    progress['done'] += receipt['size_bytes']
                 record(index, result)
+            if report is not None:
+                progress_task = asyncio.create_task(ticker())
             transfer_began = time.monotonic()
             tasks = [asyncio.create_task(worker()) for _ in range(min(parallelism, len(order)))]
             await asyncio.gather(*tasks)
             transfer_seconds = time.monotonic() - transfer_began
+            if progress_task is not None:
+                progress_task.cancel()
+                await asyncio.gather(progress_task, return_exceptions=True)
             current = destination.stat(follow_symlinks=False)
             if (current.st_dev, current.st_ino) != (pin.st_dev, pin.st_ino):
                 raise ValueError('destination path changed during transfer')
@@ -586,11 +696,14 @@ class DownloadService:
                                          'previous_destination_dir': destination_dir,
                                          'destination_dir': 'a new directory'}
             c.write_json_at(dir_fd, '_result.json', receipt)
+            if status == 'PASS':
+                await send_progress(final=True)
             return receipt
         except BaseException as error:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            for task in [*tasks, progress_task]:
+                if task is not None:
+                    task.cancel()
+            await asyncio.gather(*[t for t in [*tasks, progress_task] if t is not None], return_exceptions=True)
             c.write_json_at(dir_fd, '_interrupted.json', {
                 'status': 'INTERRUPTED_OR_UNCERTAIN', 'error_type': type(error).__name__,
                 'results_observed': results, 'not_started': [uris[i] for i in sorted(order[cursor:])],
@@ -599,7 +712,22 @@ class DownloadService:
                 'retry_with': {'tool': 'retry_failed_downloads', 'previous_destination_dir': destination_dir}})
             raise
         finally:
+            self.current_destination = None
             os.close(dir_fd)
+
+
+def progress_reporter(ctx):
+    """MCP progress notifications; advisory, so a closed client never fails a transfer."""
+    if ctx is None:
+        return None
+
+    async def report(progress, total, message):
+        try:
+            await ctx.report_progress(progress, total, message)
+        except Exception:
+            pass
+
+    return report
 
 
 def main():
@@ -612,11 +740,19 @@ def main():
         'Transient per-file failures are retried inside the batch (max_attempts, default 3). '
         'Never call a transfer tool merely to test connectivity. Do not start another batch on your own after a failure: '
         'when the user asks to retry, call retry_failed_downloads with the failed directory and a NEW directory. '
+        'download_status reads a batch directory without network access. '
         'No upload/delete/overwrite; no raw shell fallback. File payload is not returned to the Agent.'))
-    server.tool()(service.policy_info)
-    server.tool()(service.preflight_downloads)
-    server.tool()(service.download_files)
-    server.tool()(service.retry_failed_downloads)
+    from mcp.types import ToolAnnotations
+    local = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
+    remote = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=True)
+    # Transfers only create a new local directory; they never overwrite or touch Gfarm data.
+    transfer = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False,
+                               openWorldHint=True)
+    server.tool(annotations=local)(service.policy_info)
+    server.tool(annotations=remote)(service.preflight_downloads)
+    server.tool(annotations=transfer)(service.download_files)
+    server.tool(annotations=transfer)(service.retry_failed_downloads)
+    server.tool(annotations=local)(service.download_status)
     server.run(transport='stdio')
 
 
