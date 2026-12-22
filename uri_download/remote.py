@@ -134,7 +134,8 @@ def export_request(request, out):
         out.write(c.json_bytes({'protocol': c.PROTOCOL, 'uri': uri, 'before': before,
                                 'pid': process.pid, 'started_at_utc': started}))
         out.flush()
-        for raw in chunks(process, before['binding']['size_bytes'], c.TRANSFER_SECONDS):
+        for raw in chunks(process, before['binding']['size_bytes'],
+                          c.transfer_seconds(before['binding']['size_bytes'])):
             out.write(raw)
             digest.update(raw)
             total += len(raw)

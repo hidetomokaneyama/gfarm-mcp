@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import AsyncMock, call, patch
 
@@ -97,6 +98,53 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 remote.inspect_request({'uris': ['gfarm://host/outside'], 'parallelism': 4})
             identity.assert_not_called()
+
+    def test_transfer_budget_scales_with_size(self):
+        self.assertEqual(c.transfer_seconds(0), c.TRANSFER_SECONDS)
+        self.assertEqual(c.transfer_seconds(c.MAX_FILE_BYTES), 1024)
+        self.assertEqual(c.transfer_seconds(10**12), c.MAX_TRANSFER_SECONDS)
+        for value in (-1, 1.5, True, '1'):
+            with self.assertRaises(ValueError):
+                c.transfer_seconds(value)
+
+    def test_attempt_limits(self):
+        for value in (1, 3, 5):
+            self.assertEqual(c.validate_attempts(value), value)
+        for value in (0, 6, True, 2.0, '3'):
+            with self.assertRaises(ValueError):
+                c.validate_attempts(value)
+
+    def test_remote_export_budget_follows_file_size(self):
+        big = observed(size=c.MAX_FILE_BYTES)
+        budgets = []
+
+        def chunks(process, maximum, timeout):
+            budgets.append((maximum, timeout))
+            raise TimeoutError('stop after recording the budget')
+
+        process = types.SimpleNamespace(pid=1, poll=lambda: 0)
+        with patch.object(remote, 'identity'), patch.object(remote, 'observe', return_value=big), \
+                patch.object(remote, 'spawn', return_value=process), \
+                patch.object(remote, 'chunks', side_effect=chunks):
+            with self.assertRaises(TimeoutError):
+                remote.export_request({'uri': URI, 'expected': big}, io.BytesIO())
+        self.assertEqual(budgets, [(c.MAX_FILE_BYTES, c.transfer_seconds(c.MAX_FILE_BYTES))])
+
+    def test_failure_classification_keeps_only_type_names(self):
+        noise = b'ssh: connect to host storage-client.example.invalid port 22: Connection timed out\n'
+        cases = ((1, b'Gfarm URI helper failed: TimeoutError\n', True, 'TimeoutError'),
+                 (1, noise + b'Gfarm URI helper failed: RuntimeError\n', True, 'RuntimeError'),
+                 (1, b'Gfarm URI helper failed: ValueError\n', False, 'ValueError'),
+                 (255, noise, True, None), (1, noise, False, None), (1, b'', False, None))
+        for code, diagnostic, retryable, remote_type in cases:
+            with self.subTest(code=code, diagnostic=diagnostic):
+                error = server.classify_exit(code, diagnostic, server.EXPORT_RETRYABLE, 'fixed reason')
+                self.assertEqual((error.retryable, error.remote_error_type), (retryable, remote_type))
+                self.assertNotIn('example.invalid', json.dumps(server.failure_info(error)))
+        self.assertFalse(server.classify_exit(1, b'Gfarm URI helper failed: RuntimeError\n',
+                                              server.INSPECT_RETRYABLE, 'x').retryable)
+        self.assertTrue(server.failure_info(ConnectionResetError())['retryable'])
+        self.assertFalse(server.failure_info(RuntimeError('denied'))['retryable'])
 
     def test_remote_export_reject_changed_binding(self):
         with patch.object(remote, 'identity'), patch.object(remote, 'observe', return_value=observed()), patch.object(remote, 'spawn') as spawn:
@@ -263,9 +311,15 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 self.active -= 1
 
+        self.stream_ok = stream
+        self.sleeps = []
+
+        async def sleep(seconds):
+            self.sleeps.append(seconds)
+
         self.inspector = AsyncMock(side_effect=inspect)
         self.streamer = AsyncMock(side_effect=stream)
-        self.service = server.DownloadService(self.inspector, self.streamer, [str(self.root)])
+        self.service = server.DownloadService(self.inspector, self.streamer, [str(self.root)], sleep=sleep)
 
     async def asyncTearDown(self):
         self.temp.cleanup()
@@ -359,6 +413,243 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         async with self.service.lock:
             with self.assertRaises(RuntimeError):
                 await self.service.download_files([URI], self.destination)
+            with self.assertRaises(RuntimeError):
+                await self.service.retry_failed_downloads(self.destination, str(self.root / 'again'))
+
+    async def test_transient_failure_retried_then_passes(self):
+        calls = {}
+
+        async def stream(obj, fd, name, expected):
+            calls[obj['uri']] = calls.get(obj['uri'], 0) + 1
+            if calls[obj['uri']] == 1:
+                os.close(os.open(name + '.partial', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd))
+                raise server.TransferError('stream stalled', True)
+            return await self.stream_ok(obj, fd, name, expected)
+
+        self.streamer.side_effect = stream
+        uris = [URI + str(i) for i in range(3)]
+        result = await self.service.download_files(uris, self.destination, 2)
+        self.assertEqual(result['status'], 'PASS')
+        self.assertEqual(result['retried_file_count'], 3)
+        self.assertEqual(self.sleeps, [5, 5, 5])
+        for item in result['files']:
+            self.assertEqual(item['attempts'], 2)
+            self.assertEqual(item['attempt_errors'][0]['reason'], 'stream stalled')
+            self.assertFalse(Path(item['local_path'] + '.partial').exists())
+
+    async def test_final_failure_not_retried(self):
+        self.streamer.side_effect = server.TransferError('download differs from supplied expected SHA-256', False)
+        result = await self.service.download_files([URI], self.destination)
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertEqual(self.streamer.await_count, 1)
+        self.assertEqual(self.sleeps, [])
+        failure = result['files'][0]
+        self.assertEqual((failure['attempts'], failure['retryable']), (1, False))
+        self.assertEqual(result['retry_with']['tool'], 'retry_failed_downloads')
+
+    async def test_retry_attempts_are_bounded(self):
+        self.streamer.side_effect = server.TransferError('ssh transport failed', True, exit_code=255)
+        result = await self.service.download_files([URI], self.destination, max_attempts=3)
+        self.assertEqual(self.streamer.await_count, 3)
+        self.assertEqual(self.sleeps, [5, 20])
+        self.assertEqual(result['files'][0]['attempts'], 3)
+        self.assertEqual(result['retryable_failed_count'], 1)
+        self.streamer.reset_mock()
+        result = await self.service.download_files([URI], str(self.root / 'single'), max_attempts=1)
+        self.assertEqual(self.streamer.await_count, 1)
+
+    async def test_invalid_retry_options_no_remote_call(self):
+        for value in (0, 6, True, '3'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                await self.service.download_files([URI], self.destination, max_attempts=value)
+        with self.assertRaises(ValueError):
+            await self.service.download_files([URI], self.destination, continue_on_failure='yes')
+        self.inspector.assert_not_called()
+
+    async def test_no_new_attempt_after_batch_stopped(self):
+        uris = [URI + '0', URI + '1']
+
+        async def stream(obj, fd, name, expected):
+            if obj['uri'] == uris[0]:
+                await asyncio.sleep(.01)
+                raise server.TransferError('remote helper failed (ValueError)', False)
+            raise server.TransferError('stream stalled', True)
+
+        async def slow_sleep(seconds):
+            self.sleeps.append(seconds)
+            await asyncio.sleep(.05)
+
+        self.streamer.side_effect = stream
+        self.service.sleep = slow_sleep
+        result = await self.service.download_files(uris, self.destination, 2)
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertEqual([r['attempts'] for r in result['files']], [1, 1])
+        self.assertEqual(self.streamer.await_count, 2)
+
+    async def test_continue_on_failure_transfers_the_rest(self):
+        uris = [URI + str(i) for i in range(5)]
+
+        async def stream(obj, fd, name, expected):
+            if obj['uri'] == uris[2]:
+                raise server.TransferError('source metadata changed during transfer', False)
+            return await self.stream_ok(obj, fd, name, expected)
+
+        self.streamer.side_effect = stream
+        result = await self.service.download_files(uris, self.destination, 1, continue_on_failure=True)
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertEqual((result['downloaded_count'], result['failed_count']), (4, 1))
+        self.assertEqual(result['not_started'], [])
+        self.assertEqual([r['uri'] for r in result['files']], uris)
+
+    async def test_largest_file_starts_first_results_keep_order(self):
+        uris = [URI + str(i) for i in range(4)]
+        sizes = {uris[0]: 10, uris[1]: 300, uris[2]: 20, uris[3]: 300}
+
+        async def inspect(requested, workers):
+            return {'protocol': c.PROTOCOL, 'status': 'READY_NO_TRANSFER', 'caller': 'example-user',
+                    'objects': [observed(u, sizes[u]) for u in requested],
+                    'total_bytes': sum(sizes[u] for u in requested)}
+
+        self.inspector.side_effect = inspect
+        result = await self.service.download_files(uris, self.destination, 1)
+        started = [awaited.args[0]['uri'] for awaited in self.streamer.await_args_list]
+        self.assertEqual(started, [uris[1], uris[3], uris[2], uris[0]])
+        self.assertEqual([r['uri'] for r in result['files']], uris)
+        self.assertEqual(result['scheduling'], 'largest_first')
+
+    async def test_preflight_transport_failure_retried(self):
+        original = self.inspector.side_effect
+        calls = []
+
+        async def dispatch(uris, workers):
+            calls.append(uris)
+            if len(calls) == 1:
+                raise server.TransferError('ssh transport failed', True, exit_code=255)
+            return await original(uris, workers)
+
+        self.inspector.side_effect = dispatch
+        result = await self.service.download_files([URI], self.destination)
+        self.assertEqual(result['status'], 'PASS')
+        self.assertEqual(self.inspector.await_count, 2)
+        self.assertEqual(self.sleeps, [5])
+
+    async def test_progress_notifications_reach_total(self):
+        reports = []
+
+        class Ctx:
+            async def report_progress(self, progress, total, message):
+                reports.append((progress, total, message))
+
+        self.service.progress_seconds = .005
+        uris = [URI + str(i) for i in range(6)]
+        result = await self.service.download_files(uris, self.destination, 2, ctx=Ctx())
+        self.assertEqual(result['status'], 'PASS')
+        values = [r[0] for r in reports]
+        self.assertEqual(values, sorted(set(values)))
+        self.assertEqual(reports[-1][:2], (len(uris) * len(DATA), len(uris) * len(DATA)))
+        self.assertGreater(len(reports), 1)
+
+    async def test_progress_failure_never_fails_transfer(self):
+        class Broken:
+            async def report_progress(self, *args):
+                raise ConnectionResetError('client went away')
+
+        self.service.progress_seconds = .005
+        result = await self.service.download_files([URI + '0', URI + '1'], self.destination, ctx=Broken())
+        self.assertEqual(result['status'], 'PASS')
+
+    async def test_download_status_reads_without_network(self):
+        uris = [URI + str(i) for i in range(3)]
+        await self.failed_first_batch(uris, 1)
+        (Path(self.destination) / c.local_name(2, uris[2])).write_bytes(b'Y' * len(DATA))
+        status = await self.service.download_status(self.destination)
+        self.assertEqual(status['state_counts'], {'passed': 2, 'failed': 1})
+        self.assertTrue(status['retry_needed'])
+        self.assertFalse(status['running_in_this_session'])
+        checked = await self.service.download_status(self.destination, verify=True)
+        self.assertEqual([f.get('verified') for f in checked['files']], [True, None, False])
+        self.inspector.assert_not_called()
+        self.streamer.assert_not_called()
+        with self.assertRaises(ValueError):
+            await self.service.download_status('/tmp/elsewhere')
+        with self.assertRaises(ValueError):
+            await self.service.download_status(self.destination, verify='yes')
+
+    async def failed_first_batch(self, uris, bad_index, expected=None):
+        async def stream(obj, fd, name, expected_sha):
+            if obj['uri'] == uris[bad_index]:
+                raise server.TransferError('remote helper failed (ValueError)', False)
+            return await self.stream_ok(obj, fd, name, expected_sha)
+
+        self.streamer.side_effect = stream
+        result = await self.service.download_files(uris, self.destination, 2, expected,
+                                                   continue_on_failure=True)
+        self.assertEqual(result['status'], 'FAIL')
+        self.streamer.side_effect = self.stream_ok
+        self.streamer.reset_mock()
+        self.inspector.reset_mock()
+        return result
+
+    async def test_retry_failed_downloads_reuses_verified_files(self):
+        uris = [URI + str(i) for i in range(3)]
+        first = await self.failed_first_batch(uris, 1, {uris[1]: DIGEST})
+        retry_dir = str(self.root / 'retry 1')
+        result = await self.service.retry_failed_downloads(self.destination, retry_dir)
+        self.assertEqual(result['status'], 'PASS')
+        self.assertEqual((result['reused_count'], result['transferred_count']), (2, 1))
+        self.inspector.assert_awaited_once_with([uris[1]], 4)
+        self.assertEqual(self.streamer.await_args.args[3], DIGEST)
+        self.assertEqual(result['retry_of'], self.destination)
+        for index, item in enumerate(result['files']):
+            self.assertEqual(item['uri'], uris[index])
+            self.assertEqual(Path(item['local_path']), Path(retry_dir) / c.local_name(index, uris[index]))
+            self.assertEqual(Path(item['local_path']).read_bytes(), DATA)
+        self.assertTrue(result['files'][0]['reused_from_previous_batch'])
+        self.assertEqual(json.loads((Path(self.destination) / '0002.receipt.json').read_text())['status'], 'FAIL')
+        self.assertEqual(first['files'][0]['local_path'], str(Path(self.destination) / c.local_name(0, uris[0])))
+        request = json.loads((Path(retry_dir) / '_request.json').read_text())
+        self.assertEqual((request['uris'], request['retried_uris']), (uris, [uris[1]]))
+        again = await self.service.retry_failed_downloads(retry_dir, str(self.root / 'retry 2'))
+        self.assertEqual(again['status'], 'NOTHING_TO_RETRY')
+        self.assertFalse((self.root / 'retry 2').exists())
+
+    async def test_retry_downloads_again_when_earlier_file_changed(self):
+        uris = [URI + str(i) for i in range(3)]
+        await self.service.download_files(uris, self.destination)
+        changed = Path(self.destination) / c.local_name(2, uris[2])
+        changed.write_bytes(b'X' * len(DATA))
+        self.inspector.reset_mock()
+        result = await self.service.retry_failed_downloads(self.destination, str(self.root / 'retry'))
+        self.assertEqual(result['status'], 'PASS')
+        self.assertEqual((result['reused_count'], result['transferred_count']), (2, 1))
+        self.inspector.assert_awaited_once_with([uris[2]], 4)
+
+    async def test_retry_after_interruption_without_result_file(self):
+        uris = [URI + str(i) for i in range(2)]
+        await self.failed_first_batch(uris, 0)
+        (Path(self.destination) / '_result.json').unlink()
+        result = await self.service.retry_failed_downloads(self.destination, str(self.root / 'retry'))
+        self.assertEqual(result['status'], 'PASS')
+        request = json.loads((self.root / 'retry' / '_request.json').read_text())
+        self.assertTrue(request['previous_batch_state'].startswith('unknown'))
+
+    async def test_retry_rejects_unsafe_or_reused_directories(self):
+        await self.failed_first_batch([URI + '0', URI + '1'], 1)
+        with self.assertRaises(ValueError):
+            await self.service.retry_failed_downloads(self.destination, self.destination)
+        with self.assertRaises(ValueError):
+            await self.service.retry_failed_downloads('/tmp/elsewhere', str(self.root / 'retry'))
+        (self.root / 'exists').mkdir()
+        with self.assertRaises(ValueError):
+            await self.service.retry_failed_downloads(self.destination, str(self.root / 'exists'))
+        (self.root / 'not a batch').mkdir(mode=0o700)
+        with self.assertRaises(FileNotFoundError):
+            await self.service.retry_failed_downloads(str(self.root / 'not a batch'), str(self.root / 'retry'))
+        os.chmod(self.destination, 0o750)
+        with self.assertRaises(ValueError):
+            await self.service.retry_failed_downloads(self.destination, str(self.root / 'retry'))
+        self.inspector.assert_not_called()
+        self.streamer.assert_not_called()
 
 
 class StreamTests(unittest.IsolatedAsyncioTestCase):
@@ -377,15 +668,15 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         os.close(self.fd)
         self.temp.cleanup()
 
-    async def run_stream(self, payload=None, expected=None, exit_code=0):
+    async def run_stream(self, payload=None, expected=None, exit_code=0, stderr=b''):
         import base64
         raw = c.json_bytes(self.header) + DATA + c.json_bytes(self.footer) if payload is None else payload
 
         async def process(_):
             child = await asyncio.create_subprocess_exec(
-                sys.executable, '-c', 'import sys,base64;sys.stdout.buffer.write(base64.b64decode(sys.argv[1]));sys.exit(int(sys.argv[2]))',
-                base64.b64encode(raw).decode(), str(exit_code), stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, start_new_session=True)
+                sys.executable, '-c', 'import sys,base64;sys.stdout.buffer.write(base64.b64decode(sys.argv[1]));sys.stderr.buffer.write(base64.b64decode(sys.argv[3]));sys.exit(int(sys.argv[2]))',
+                base64.b64encode(raw).decode(), str(exit_code), base64.b64encode(stderr).decode(),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
             # Tiny fixtures fit in the StreamReader buffer. Reap this finite
             # fixture producer before testing parser failures, so cleanup does
             # not depend on sandbox permission to kill an already-exiting PID.
@@ -395,41 +686,76 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, 'open_remote', side_effect=process):
             return await server.stream_one(self.obj, self.fd, 'out.json', expected)
 
+    async def assert_transfer_error(self, retryable, **kwargs):
+        with self.assertRaises(server.TransferError) as caught:
+            await self.run_stream(**kwargs)
+        self.assertEqual(caught.exception.retryable, retryable)
+        self.assertFalse((self.root / 'out.json').exists())
+        return caught.exception
+
     async def test_valid_stream(self):
         result = await self.run_stream(expected=DIGEST)
         self.assertTrue(result['expected_sha256_verified'])
+        self.assertIn('throughput_bytes_per_second', result)
         self.assertEqual((self.root / 'out.json').read_bytes(), DATA)
         self.assertFalse((self.root / 'out.json.partial').exists())
 
     async def test_wrong_expected_sha_no_publish(self):
-        with self.assertRaises(ValueError):
-            await self.run_stream(expected='0' * 64)
-        self.assertFalse((self.root / 'out.json').exists())
+        await self.assert_transfer_error(False, expected='0' * 64)
         self.assertTrue((self.root / 'out.json.partial').exists())
 
     async def test_changed_metadata_no_publish(self):
         self.footer['after'] = observed(size=99)
-        with self.assertRaises(ValueError):
-            await self.run_stream()
-        self.assertFalse((self.root / 'out.json').exists())
+        await self.assert_transfer_error(False)
 
     async def test_wrong_remote_sha_no_publish(self):
         self.footer['sha256'] = '0' * 64
-        with self.assertRaises(ValueError):
-            await self.run_stream()
+        await self.assert_transfer_error(True)
 
     async def test_truncated_no_publish(self):
-        with self.assertRaises(ValueError):
-            await self.run_stream(payload=c.json_bytes(self.header) + DATA[:2])
+        error = await self.assert_transfer_error(False, payload=c.json_bytes(self.header) + DATA[:2])
+        self.assertEqual(error.reason, 'stream ended early')
+
+    async def test_truncated_by_ssh_failure_is_retryable(self):
+        error = await self.assert_transfer_error(True, payload=c.json_bytes(self.header) + DATA[:2],
+                                                 exit_code=255)
+        self.assertEqual(error.reason, 'ssh transport failed')
+
+    async def test_remote_transient_failure_is_retryable(self):
+        error = await self.assert_transfer_error(True, payload=b'', exit_code=1,
+                                                 stderr=b'Gfarm URI helper failed: TimeoutError\n')
+        self.assertEqual(error.remote_error_type, 'TimeoutError')
+
+    async def test_remote_changed_source_is_final(self):
+        error = await self.assert_transfer_error(False, payload=b'', exit_code=1,
+                                                 stderr=b'Gfarm URI helper failed: ValueError\n')
+        self.assertEqual(error.remote_error_type, 'ValueError')
 
     async def test_extra_stream_bytes_no_publish(self):
         raw = c.json_bytes(self.header) + DATA + c.json_bytes(self.footer) + b'extra'
-        with self.assertRaises(ValueError):
-            await self.run_stream(payload=raw)
+        await self.assert_transfer_error(False, payload=raw)
 
     async def test_nonzero_exit_no_publish(self):
-        with self.assertRaises(RuntimeError):
-            await self.run_stream(exit_code=1)
+        await self.assert_transfer_error(False, exit_code=1)
+
+    async def test_stalled_stream_is_retryable(self):
+        class Silent:  # header, then nothing: no EOF and no exit
+            def __init__(self, data):
+                self.stdout, self.stderr = asyncio.StreamReader(), asyncio.StreamReader()
+                self.stdout.feed_data(data)
+                self.stderr.feed_eof()
+                self.returncode, self.pid = 0, -1  # stop_process must not signal anything
+
+            async def wait(self):
+                return self.returncode
+
+        async def process(_):
+            return Silent(c.json_bytes(self.header) + DATA[:3])
+
+        with patch.object(server, 'open_remote', side_effect=process), patch.object(c, 'STALL_SECONDS', .05):
+            with self.assertRaises(server.TransferError) as caught:
+                await server.stream_one(self.obj, self.fd, 'out.json')
+        self.assertEqual((caught.exception.reason, caught.exception.retryable), ('stream stalled', True))
         self.assertFalse((self.root / 'out.json').exists())
 
     async def test_existing_file_not_overwritten(self):
@@ -444,6 +770,15 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FileExistsError):
             await self.run_stream()
         self.assertEqual((self.root / 'target').read_bytes(), b'keep')
+
+    async def test_byte_counter_sees_every_chunk(self):
+        received = []
+        token = server.BYTES_RECEIVED.set(received.append)
+        try:
+            await self.run_stream()
+        finally:
+            server.BYTES_RECEIVED.reset(token)
+        self.assertEqual(sum(received), len(DATA))
 
     async def test_bounded_diagnostics(self):
         stream = asyncio.StreamReader()
