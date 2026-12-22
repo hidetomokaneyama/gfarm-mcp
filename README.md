@@ -19,7 +19,7 @@ python3.11 -I -S -B check_metadata.py
 python3.11 -I -S -B uri_download/run_tests.py
 ```
 
-Expect 10 metadata and search checks and 69 transfer tests. These use the standard library, stub MCP registration, and use local synthetic streams instead of Gfarm or SSH. No network access, credentials or model downloads are needed. They do not exercise live transport or measure performance.
+Expect 17 metadata, search and health checks and 69 transfer tests. These use the standard library, stub MCP registration, and use local synthetic streams instead of Gfarm or SSH. No network access, credentials or model downloads are needed. They do not exercise live transport or measure performance.
 
 ## Using the servers
 
@@ -28,6 +28,27 @@ Use one isolated environment per role. The original source and search services u
 ### 1. Inspect metadata
 
 Configure an authenticated Gfarm client and a trusted map of allowed roots in `HPCI_MCP_ROOTS_JSON`, for example `{"example_root":"gfarm:///example-data"}`. Configure `HPCI_MCP_GFARM_BIN`, `HPCI_MCP_GFARM_XML_BIN` and a private `HPCI_MCP_AUDIT_LOG`. The XML-enabled Gfarm tools must be installed separately. Call `policy_info` first, then use a returned root ID and a relative path with `inventory_page` or `get_object_binding`.
+
+#### Check that Gfarm is usable
+
+`gfarm_whoami` returns the Gfarm user name the reader acts as (`gfwhoami`).
+
+`gfarm_health` runs `gfwhoami`, `gfmdhost -l`, `gfdf` and `gfhost -lvu` in parallel. It returns `ok: true` only when all three checks pass:
+
+| Check | Passes when |
+| --- | --- |
+| `metadata` | `gfmdhost -l` reaches a master metadata server in `+` state |
+| `file_servers` | `gfhost -lvu` finds at least one accessible file server: it answered the load query and the authenticated connection succeeded |
+| `capacity` | `gfdf` shows more than `min_free_bytes` free on an accessible file server that is not read-only. The default is Gfarm's `minimum_free_disk_space` default of 512 MiB, set by `HPCI_MCP_MIN_FREE_BYTES`; gfmd does not schedule writes below it |
+
+The result also lists:
+
+- `failed_checks`;
+- the metadata servers and their states;
+- counts of file servers by state (`up`, `gfsd_refused`, `connection_failed`, `unreachable`);
+- up to 32 file servers that could not be reached, each with the reason `gfhost -v` gave.
+
+Interface addresses are dropped. Pass `root_id` to query the Gfarm of an allowed root (`-P`). Both tools are read-only and audited like the others.
 
 Review the full tool list before exposing the reader. It includes administrative observations such as bounded log reads beyond the adapter's five required tools. Limit privileges, roots and enabled operations to the caller's needs.
 

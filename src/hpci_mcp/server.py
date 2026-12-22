@@ -106,6 +106,24 @@ def gfhost_health(root_id: str) -> dict:
 
 
 @MCP.tool()
+def gfarm_health(root_id: str | None = None, min_free_bytes: int | None = None) -> dict:
+    """Check that Gfarm is usable. Read-only; runs gfwhoami, gfmdhost -l, gfdf and gfhost -lvu.
+
+    ok is true when gfmdhost -l reaches a master metadata server in "+" state, gfhost -lvu finds
+    at least one accessible file server, and gfdf shows more than min_free_bytes (default: Gfarm's
+    minimum_free_disk_space, 512 MiB) free on an accessible, non-read-only file server. Also returns
+    the Gfarm user name. root_id selects the Gfarm of an allowed root (-P).
+    """
+    return OPS.gfarm_health(root_id, min_free_bytes)
+
+
+@MCP.tool()
+def gfarm_whoami(root_id: str | None = None) -> dict:
+    """Return the Gfarm user name this server acts as (gfwhoami). root_id selects the Gfarm (-P)."""
+    return OPS.gfarm_whoami(root_id)
+
+
+@MCP.tool()
 def checksum_verify(root_id: str, relative_path: str, expected_checksum: str) -> dict:
     """Compare Gfarm's checksum metadata with an expected hexadecimal digest."""
     return OPS.checksum_verify(root_id, relative_path, expected_checksum)
